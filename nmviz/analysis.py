@@ -19,6 +19,8 @@ categories = {
     "near": "Near-coincident vertices",
     "sliver": "Zero-area slivers",
     "piece": "Suspect pieces",
+    "flip": "Same-direction edges (flipped faces)",
+    "backhit": "Reversed faces (Bambu Studio's ray test)",
 }
 
 
@@ -54,6 +56,10 @@ class Report:
     issues: list = field(default_factory=list)
     pieces: np.ndarray = None     # piece index per face
     pieceCount: int = 0
+    pieceVolumes: np.ndarray = None
+    sameDirectionEdges: int = 0
+    reversedFaces: bool = None    # Bambu Studio's "Error: reversed faces detected"; None if not checked
+    reversedReason: str = ""
 
     def byCategory(self, category):
         return [i for i in self.issues if i.category == category]
@@ -175,6 +181,23 @@ def analyze(mesh, settings=None):
     report.issues += edgeIssues("nm", report, edges, counts, starts, edgeFaces, counts > 2, settings)
     report.issues += edgeIssues("open", report, edges, counts, starts, edgeFaces, counts == 1, settings)
 
+    # Same-direction edges, as its_edge_diagnostics counts them: an undirected edge used twice in the same
+    # direction, i.e. two neighbouring faces wound opposite ways (one is flipped). Any of them makes Bambu Studio
+    # report reversed faces without its ray test.
+    good = ~((faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 0] == faces[:, 2]))
+    fg = faces[good].astype(np.int64)
+    da = np.concatenate([fg[:, 0], fg[:, 1], fg[:, 2]])
+    db = np.concatenate([fg[:, 1], fg[:, 2], fg[:, 0]])
+    dKeys, dCounts = np.unique(da * nVerts + db, return_counts=True)
+    dup = dKeys[dCounts >= 2]
+    flipMask = np.zeros(len(edges), bool)
+    if len(dup):
+        lo, hi = np.minimum(dup // nVerts, dup % nVerts), np.maximum(dup // nVerts, dup % nVerts)
+        edgeKeys = edges[:, 0] * nVerts + edges[:, 1]
+        flipMask[np.searchsorted(edgeKeys, lo * nVerts + hi)] = True
+    report.sameDirectionEdges = int(flipMask.sum())
+    report.issues += edgeIssues("flip", report, edges, counts, starts, edgeFaces, flipMask, settings)
+
     # Vertex pairs: identical positions are pinch (bowtie) vertices that Bambu Studio split into copies;
     # pairs a hair apart pinch shut under any distance-based weld.
     tree = cKDTree(v)
@@ -235,6 +258,7 @@ def analyze(mesh, settings=None):
     report.pieces, report.pieceCount = pieces, pieceCount
     signed = np.einsum("ij,ij->i", tri[:, 0], np.cross(tri[:, 1], tri[:, 2])) / 6
     volume = np.bincount(pieces, weights=signed, minlength=pieceCount)
+    report.pieceVolumes = volume
     faceCount = np.bincount(pieces, minlength=pieceCount)
     badFaces = np.zeros(nFaces, bool)
     edgeOfSlot = np.repeat(np.arange(len(counts)), counts)
@@ -258,4 +282,54 @@ def analyze(mesh, settings=None):
                      f"vol {volume[p]:.4g} mm3, {', '.join(reasons)}", pts,
             f"{'open, so the volume is only approximate' if openPiece[p] else 'closed'}; bbox {fmt(pts.min(axis=0))} to {fmt(pts.max(axis=0))}",
             points=pts.mean(axis=0, keepdims=True), faceIds=ids))
+    reversedFaces(report, mesh.stats, tri)
     return report
+
+
+def reversedFaces(report, stats, tri):
+    """Explain Bambu Studio's "reversed faces detected" from the helper's log of its own test: either the edge
+    shortcut (any non-manifold or same-direction edge), or rays cast from outside whose first hit was a back face.
+    Each back-facing hit is judged: on an inside-out piece it is real; on a piece that is the right way out it is
+    most likely the ray test's own miss, e.g. a ray running along the plane of a face it then can't see."""
+    flag = stats.get("has_reversed_faces")
+    report.reversedFaces = flag
+    if not flag:
+        return
+    log = stats.get("reversed") or {}
+    if log.get("shortcut") or report.nonManifoldEdges or report.sameDirectionEdges:
+        why = []
+        if report.nonManifoldEdges:
+            why.append(f"{report.nonManifoldEdges} non-manifold edge(s)")
+        if report.sameDirectionEdges:
+            why.append(f"{report.sameDirectionEdges} same-direction edge(s)")
+        report.reversedReason = (f"set by the {' and '.join(why)} (Bambu Studio flags any, without casting rays); "
+                                 "fix those, then check again")
+        return
+    hits = log.get("backHits", [])
+    summary = log.get("summary") or {}
+    report.reversedReason = (f"{summary.get('back', len(hits))} of {summary.get('rays', 46)} rays from outside "
+                             "hit a back face first")
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
+    for k, h in enumerate(hits):
+        face, hit, d = h["face"], np.array(h["hit"]), np.array(h["dir"])
+        lines = [f"ray direction {fmt(d)}, face {face} normal {fmt(np.array(h['N']))}"]
+        ids = [face]
+        if face < len(report.pieces):
+            p = report.pieces[face]
+            vol = report.pieceVolumes[p]
+            if vol < 0:
+                verdict = f"real: piece {p} is inside-out (vol {vol:.4g} mm3); flip its normals"
+            else:
+                verdict = f"probably the ray test's own miss: piece {p} is the right way out (vol {vol:.4g} mm3)"
+                # Faces whose plane holds the whole ray: the ray runs along them and can't hit them
+                along = np.nonzero((np.abs(n @ d) < 1e-6) & (np.abs(np.einsum("ij,ij->i", n, hit - tri[:, 0])) < 1e-4))[0]
+                if len(along):
+                    c = tri[along].reshape(-1, 3)
+                    lines.append(f"the ray runs in the plane of {len(along)} face(s) ({fmt(c.min(axis=0))} to "
+                                 f"{fmt(c.max(axis=0))}), so it can't see them and the far wall's inside is hit first")
+                    ids += list(along[:200])
+        else:
+            verdict = "face index outside the mesh"
+        report.issues.append(makeIssue("backhit", f"hit {k + 1} at {fmt(hit)}: {verdict}", hit[None],
+                                       "\n".join(lines), points=hit[None], faceIds=np.array(ids)))

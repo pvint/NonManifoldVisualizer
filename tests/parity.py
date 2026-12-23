@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compare bsmesh (and the exact-weld fallback) against `bambu-studio --info` on STL files.
+"""Compare bsmesh (and the exact-weld fallback) against `bambu-studio --debug 5 --info` on STL files:
+non-manifold and open edge counts, and the reversed-faces flag (R in the table).
 
 Usage: parity.py file.stl|dir [...]
 Exit code 1 on any mismatch with Bambu Studio.
@@ -21,7 +22,7 @@ def main():
         paths += sorted(p.rglob("*.stl")) if p.is_dir() else [p]
 
     bad = 0
-    print(f"{'file':44s} {'BS nm/open':>11s} {'bsmesh':>11s} {'weld':>11s}")
+    print(f"{'file':44s} {'BS nm/open':>11s} {'bsmesh':>11s} {'weld':>11s}  (R: reversed faces)")
     for path in paths:
         bs = bambuInfo(path)
         if bs is None:
@@ -32,10 +33,11 @@ def main():
         weld = analyze(loadExactWeld(path))
         bsPair = (bs["non_manifold_edges"], bs["open_edges"])
         helperPair = (helper["non_manifold_edges"], helper["open_edges"])
+        bsR, helperR = bool(bs["has_reversed_faces"]), bool(helper["has_reversed_faces"])
         weldPair = (weld.nonManifoldEdges, weld.openEdges)
-        ok = helperPair == bsPair
+        ok = helperPair == bsPair and helperR == bsR
         bad += not ok
-        print(f"{str(path)[-44:]:44s} {'%d/%d' % bsPair:>11s} {'%d/%d' % helperPair:>11s} {'%d/%d' % weldPair:>11s}"
+        print(f"{str(path)[-44:]:44s} {'%d/%d' % bsPair + ' R' * bsR:>11s} {'%d/%d' % helperPair + ' R' * helperR:>11s} {'%d/%d' % weldPair:>11s}"
               f"  {'ok' if ok else 'MISMATCH'}{'' if weldPair == bsPair else '  (weld differs)'}")
     print(f"{len(paths) - bad}/{len(paths)} match Bambu Studio")
     return 1 if bad else 0

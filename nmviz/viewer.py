@@ -4,6 +4,7 @@ Usage: nmview [file.stl]
 Keys: n / p next / previous issue, f fit all, x X-ray, w wireframe, ctrl+o open, ctrl+q quit.
 """
 
+import html
 import os
 import sys
 import threading
@@ -40,8 +41,10 @@ colours = {
     "near": (1.00, 0.30, 0.80),
     "sliver": (1.00, 0.90, 0.10),
     "piece": (0.10, 0.85, 0.90),
+    "flip": (0.20, 0.45, 1.00),
+    "backhit": (1.00, 0.20, 0.55),
 }
-shownByDefault = {"nm", "open", "pinch", "piece"}
+shownByDefault = {"nm", "open", "flip", "backhit", "pinch", "piece"}
 maxListed = 5000
 meshColour = (0.78, 0.78, 0.80)
 
@@ -486,6 +489,9 @@ class Viewer(QMainWindow):
             head = f"<span style='color:#f44;font-size:15pt'><b>Error: {r.nonManifoldEdges} non-manifold edge{'s' if r.nonManifoldEdges != 1 else ''}</b></span>"
         else:
             head = "<span style='color:#4c4;font-size:15pt'><b>No non-manifold edges</b></span>"
+        if r.reversedFaces:
+            head += (f"<br><span style='color:#f44'><b>Error: reversed faces detected</b></span>"
+                     f"<br><small>{html.escape(r.reversedReason)}</small>")
         if r.openEdges:
             head += f"<br><span style='color:#fa3'>Info: {r.openEdges} open edge{'s' if r.openEdges != 1 else ''}</span>"
         removed = s.get("degenerate_facets", 0)
@@ -571,8 +577,10 @@ class Viewer(QMainWindow):
         if not isinstance(info, dict):
             self.statusBar().showMessage(f"bambu-studio --info failed: {info or 'not installed'}")
             return
-        same = (info["non_manifold_edges"], info["open_edges"]) == (self.report.nonManifoldEdges, self.report.openEdges)
-        text = (f"bambu-studio --info: {info['non_manifold_edges']} non-manifold, {info['open_edges']} open edges - "
+        same = ((info["non_manifold_edges"], info["open_edges"], bool(info["has_reversed_faces"]))
+                == (self.report.nonManifoldEdges, self.report.openEdges, bool(self.report.reversedFaces)))
+        text = (f"bambu-studio --info: {info['non_manifold_edges']} non-manifold, {info['open_edges']} open edges"
+                f"{', reversed faces' if info['has_reversed_faces'] else ''} - "
                 + ("matches" if same else "MISMATCH"))
         self.summary.setText(self.summary.text() + f"<br><span style='color:{'#4c4' if same else '#f44'}'>{text}</span>")
         self.statusBar().showMessage(text)

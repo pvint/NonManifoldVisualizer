@@ -8,6 +8,8 @@
 
 #include <libslic3r/Log.hpp>
 
+#include <cstdio>
+
 namespace Slic3r::log_detail {
 
 namespace {
@@ -47,8 +49,8 @@ std::string kv_failed(std::string_view key) noexcept
     }
 }
 
-// Same threshold as the filter main.cpp sets, so filtered records are not even formatted.
-bool log_enabled(LogLevel level) { return level >= LogLevel::warning; }
+// Info and up: main.cpp's filter keeps warnings plus the reversed-faces test's info lines, so those must be formatted.
+bool log_enabled(LogLevel level) { return level >= LogLevel::info; }
 
 LogStream::LogStream(LogLevel level, const char *file, int line, const char *func) : m_level(level)
 {
@@ -71,6 +73,12 @@ LogStream::~LogStream()
         std::string message = m_buf.str();
         while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
             message.pop_back();
+        // Warnings and up, and the reversed-faces test's info lines, go straight to stderr: Boost.Log's default
+        // console sink printed nothing here (2026-12-23), and nmcheck parses these lines.
+        if (m_level >= LogLevel::warning || message.find("reversed-faces:") != std::string::npos) {
+            fprintf(stderr, "%s\n", message.c_str());
+            return;
+        }
         BOOST_LOG_STREAM_WITH_PARAMS(::boost::log::trivial::logger::get(),
                                      (::boost::log::keywords::severity = static_cast<boost::log::trivial::severity_level>(m_level)))
             << message;

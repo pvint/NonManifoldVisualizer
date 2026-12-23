@@ -2,7 +2,8 @@
 
 Shows exactly the non-manifold edges Bambu Studio reports on an STL, plus the usual causes.
 
-- `nmcheck file.stl`: terminal report of what Bambu Studio will flag, with STL coordinates.
+- `nmcheck file.stl`: terminal report of what Bambu Studio will flag (non-manifold edges, reversed faces), with STL coordinates.
+  `nmcheck file.3mf` asks Bambu Studio itself, object by object.
 - `nmview file.stl`: 3D viewer (PySide6 + VTK) that highlights each issue and flies to it. It's also in the KDE
   menu (and favourites) as "Non-manifold Viewer", and in Dolphin's Open With for STLs.
 
@@ -48,12 +49,13 @@ BS in the cases BS repairs or misses (see `tests/parity.py` output).
 
 ```sh
 nmcheck part.stl                 # BS-style summary + where each issue is
-nmcheck --bs-check part.stl      # also run `bambu-studio --info` and compare counts
+nmcheck --bs-check part.stl      # also run `bambu-studio --debug 5 --info` and compare
+nmcheck project.3mf              # Bambu Studio's own verdict per object
 nmcheck --all --json part.stl    # everything, machine-readable
 nmview part.stl
 ```
 
-`nmcheck` exits 0 when BS would show no error, 1 when it would report non-manifold edges, 2 if a file can't be read.
+`nmcheck` exits 0 when BS would show no error, 1 when it would report non-manifold edges or reversed faces, 2 if a file can't be read.
 By default it hides near-coincident pairs that are only tiny real edges and lists slivers as a count; `--all`
 shows everything. `--tol` and `--sliver` set the near-coincident distance (mm) and sliver area (mm²).
 
@@ -65,6 +67,8 @@ shows everything. `--tol` and `--sliver` set the near-coincident distance (mm) a
 | Near-coincident vertices (pink) | vertices closer than the tolerance. "Gaps" aren't joined by an edge; grey entries are only tiny real edges |
 | Zero-area slivers (yellow) | triangles below the area threshold |
 | Suspect pieces (cyan) | inside-out (negative volume), zero-thickness flaps, tiny pieces |
+| Same-direction edges (blue) | two neighbouring faces wound opposite ways: BS then reports reversed faces |
+| Reversed faces (pink) | a ray of BS's test whose first hit was a back face, with a verdict |
 
 Viewer keys: `n`/`p` next/previous issue (visible layers only), `f` fit, `x` X-ray, `w` wireframe, `ctrl+o` open.
 Clicking the model shows the picked point and nearest vertex. You can drop an STL onto the window. The file is
@@ -126,18 +130,27 @@ qdbus6 org.kde.ActivityManager /ActivityManager/Resources/Linking \
 The viewer sets its app name, `WM_CLASS` and desktop file name to `nmview`, so the taskbar shows it as
 "Non-manifold Viewer" with this icon, not as python3.
 
-## To do: reversed faces (2026-12-09)
+## Reversed faces (added 2026-12-23)
 
-Bambu Studio 2.9's GUI also shows "Error: reversed faces detected, which may affect rendering"
-(`GUI_ObjectList.cpp`, from `has_reversed_faces`), and nmcheck doesn't check it yet. `crevice_tpu.stl`
-(VacuumAttachments) passed `nmcheck --bs-check` and then got that error in the GUI.
-- The check is `its_detect_reversed_faces` (`libslic3r/MeshDiagnostics.cpp`). Any non-manifold or
-  same-direction edge sets it. Otherwise, on a closed mesh, 46 rays are cast from outside the bounding box
-  towards its centre, and a back-facing first hit sets it.
-- `bambu-studio --info` prints nothing about it, but `--debug 5 --info file` logs it:
-  grep `reversed-faces: FLAG`, and see `layer3 backface#` for the face, ray and hit point.
-  Add that to `--bs-check`, and run it on a 3mf as well as on the STL.
-- It can be a false positive. The crevice TPU tip is a clean closed ring, 0 .. 8 mm tall, with a level
-  face at z 4: the bounding box's centre height. A horizontal ray in that face's plane loses the hit,
-  and the first one left is on the inside of the far wall (hit (4, 9.1, 4), N (-1, 0, 0)). So report
-  the hit point, and say when it lies in the plane of a face, rather than calling the mesh broken.
+Bambu Studio 2.9's object list also shows "Error: reversed faces detected, which may affect rendering"
+(`GUI_ObjectList.cpp`, from `has_reversed_faces`). nmcheck reports it, from BS's own test:
+`bsmesh` calls `its_quick_diagnostics`, which is what `fill_initial_stats()` (`TriangleMesh.cpp`) runs on import, and passes
+the test's `reversed-faces:` log lines to stderr (`log_stub.cpp` writes them itself: Boost.Log's default sink printed
+nothing). How BS decides (`libslic3r/MeshDiagnostics.cpp`, `its_detect_reversed_faces`):
+- Any non-manifold or **same-direction edge** (two neighbouring faces wound opposite ways) sets it, without rays.
+  nmcheck says so and lists the same-direction edges (blue in the viewer).
+- Otherwise, on a closed mesh, 46 rays are cast from outside the bounding box towards its centre. Hits that are coincident,
+  on an edge or vertex, grazing or on slivers are skipped, and a back-facing first hit sets it.
+  nmcheck lists each back-facing hit (pink) with a verdict: on an **inside-out piece** it is real (flip that piece);
+  on a piece that is the right way out it is most likely the test's own miss, and nmcheck says when the ray ran along the
+  plane of faces it therefore couldn't see (the crevice TPU tip v3: a level face at z 4, the box's centre height).
+- Import repair runs first, so a single flipped face or a wholly inside-out shell is re-oriented by admesh and not flagged:
+  what survives is mostly inside-out shells nested in or touching others, and the edge cases above.
+
+The flag counts as an error: nmcheck exits 1. `--bs-check` runs `bambu-studio --debug 5 --info` and compares the flag
+from the import's own mesh (the first `mesh-stats` line; the later ones are hulls). `nmcheck X.3mf` asks Bambu Studio
+about each object of a project (matched to the debug lines by face count); for where and why, export the object as STL.
+
+Checked 2026-12-23 against BS at commit 2aa4312d4 (the installed 02.09.02H build): the 25 fixtures and the flag on 33 of
+the project STLs (8 ray-test flags, 5 edge-shortcut flags, 20 clean) all match. Of 1559 STLs under `~/Documents/Blender`, 90 are
+flagged: 82 by the edge shortcut, 8 by rays (StashContainer, SuetFeeder, 2X6BirdFeeder: inside-out shells; `crevice_v3_tpu`: the miss).
