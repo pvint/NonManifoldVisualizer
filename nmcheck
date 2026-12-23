@@ -1,0 +1,4 @@
+#!/bin/sh
+# Launcher for nmviz.cli; works through symlinks (e.g. from ~/.local/bin).
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m nmviz.cli "$@"

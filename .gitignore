@@ -1,0 +1,6 @@
+bsmesh/build/
+bsmesh/.cache/
+__pycache__/
+*.pyc
+result.json
+.bak/
