@@ -21,6 +21,7 @@ categories = {
     "piece": "Suspect pieces",
     "flip": "Same-direction edges (flipped faces)",
     "backhit": "Reversed faces (Bambu Studio's ray test)",
+    "support": "Unsupported overhangs",      # projects only, see supports.py
 }
 
 

@@ -4,6 +4,8 @@ Shows exactly the non-manifold edges Bambu Studio reports on an STL, plus the us
 
 - `nmcheck file.stl`: terminal report of what Bambu Studio will flag (non-manifold edges, reversed faces), with STL coordinates.
   `nmcheck file.3mf` asks Bambu Studio itself, object by object.
+- `nmcheck --supports project.3mf`: where Bambu Studio's "overhang region(s) that could not get support" are, and what is
+  under them. `nmview project.3mf` shows them. See [Unsupported overhangs](#unsupported-overhangs-added-2026-12-29).
 - `nmview file.stl`: 3D viewer (PySide6 + VTK) that highlights each issue and flies to it. It's also in the KDE
   menu (and favourites) as "Non-manifold Viewer", and in Dolphin's Open With for STLs.
 
@@ -40,7 +42,8 @@ cmake -S bsmesh -B bsmesh/build && cmake --build bsmesh/build
 The build compiles the admesh, LocalesUtils and MeshDiagnostics sources in place from the BambuStudio tree
 (`-DBAMBU_SRC=...`, default `~/Documents/src/BambuStudio`). `bsmesh/main.cpp` holds a copy of the static
 `trianglemesh_repair_on_import()` from `src/libslic3r/TriangleMesh.cpp`; re-check it after big BS updates.
-It needs system Boost (log, nowide) and Eigen3. Python needs numpy, scipy, PySide6 and vtk.
+It needs system Boost (log, nowide) and Eigen3. Python needs numpy, scipy, PySide6 and vtk,
+and shapely for the outlines of unsupported overhangs (without it only their middle is marked).
 
 Without the helper, both tools fall back to the exact-weld recipe above and say so. The fallback can differ from
 BS in the cases BS repairs or misses (see `tests/parity.py` output).
@@ -53,9 +56,12 @@ nmcheck --bs-check part.stl      # also run `bambu-studio --debug 5 --info` and 
 nmcheck project.3mf              # Bambu Studio's own verdict per object
 nmcheck --all --json part.stl    # everything, machine-readable
 nmview part.stl
+nmcheck --supports --plate 3 project.3mf   # slice plate 3 (default: every plate) and locate unsupported overhangs
+nmview --plate 3 project.3mf               # the same in 3D; without --plate: pick a plate, then "Find unsupported overhangs"
 ```
 
-`nmcheck` exits 0 when BS would show no error, 1 when it would report non-manifold edges or reversed faces, 2 if a file can't be read.
+`nmcheck` exits 0 when BS would show no error, 1 when it would report non-manifold edges or reversed faces
+(with `--supports`: unsupported overhangs), 2 if a file can't be read or sliced.
 By default it hides near-coincident pairs that are only tiny real edges and lists slivers as a count; `--all`
 shows everything. `--tol` and `--sliver` set the near-coincident distance (mm) and sliver area (mm²).
 
@@ -91,6 +97,7 @@ under the object, so check which part file it really is.
 | `bsmesh/` | C++ helper: BS's import code, writes the mesh BS builds + a JSON stats line |
 | `nmviz/bsImport.py` | runs the helper (or the exact-weld fallback), `bambu-studio --info` wrapper |
 | `nmviz/analysis.py` | edge classification (same rule as `its_edge_diagnostics`), extras, grid-cell clustering |
+| `nmviz/supports.py` | projects: plates and meshes from the 3mf, `bambu-studio --slice`, finding its regions in the mesh |
 | `nmviz/cli.py`, `nmviz/viewer.py` | `nmcheck` and `nmview` |
 | `nmcheck`, `nmview` | launchers (work through symlinks) |
 | `assets/` | icon and desktop entry |
@@ -102,6 +109,7 @@ under the object, so check which part file it really is.
 python3 tests/makeFixtures.py /tmp/fixtures   # small STLs with one defect each, binary and ASCII
 python3 tests/parity.py /tmp/fixtures          # bsmesh vs `bambu-studio --info` vs exact weld
 python3 tests/parity.py ~/Documents/Blender    # every STL under a folder
+python3 tests/supports.py                      # unsupported overhangs on a made-up project, without Bambu Studio
 ```
 
 Results on 2026-10-30, against BS at commit beb1b1363:
@@ -154,3 +162,26 @@ about each object of a project (matched to the debug lines by face count); for w
 Checked 2026-12-23 against BS at commit 2aa4312d4 (the installed 02.09.02H build): the 25 fixtures and the flag on 33 of
 the project STLs (8 ray-test flags, 5 edge-shortcut flags, 20 clean) all match. Of 1559 STLs under `~/Documents/Blender`, 90 are
 flagged: 82 by the edge shortcut, 8 by rays (StashContainer, SuetFeeder, 2X6BirdFeeder: inside-out shells; `crevice_v3_tpu`: the miss).
+
+## Unsupported overhangs (added 2026-12-29)
+
+After slicing, BS can warn: "Model X has N overhang region(s) that could not get support", without saying where.
+`PrintObject::warn_uncovered_overhangs()` (`PrintObject.cpp`) logs each region's height, middle and area, but the app's
+log is encrypted. The command-line slicer logs the same lines in plain text, so the tool runs
+`bambu-studio --debug 3 --slice N` on the project and reads them there.
+
+- It slices the **saved** 3mf: save in BS first if you changed anything. It takes as long as slicing in BS, plus loading.
+  The G-code and BS's temporary files are deleted; the 3mf is only read.
+- Height, middle and area are BS's. The outline is the tool's own: what sticks out of a layer past the one below by more than
+  the threshold angle allows (BS's rule), at the island that fits BS's middle. BS's area differs a little: it leaves out a strip along
+  the wall (the support's xy distance) and adds painted areas. If nothing in the mesh fits, only the middle is marked.
+- "below it" is what is straight under the overhang. If that is the model and "On build plate only" is on, support has nowhere to
+  stand, which is the likely cause.
+- BS only checks objects with tree supports, so plates without any are skipped. It shows no warning if an object's regions total less
+  than 20 mm²; the tool lists those too and says so (grey in the viewer).
+- Coordinates are plate coordinates (from the plate's front left corner). Each region is also given in the coordinates of the STL as
+  it was imported.
+
+Checked 2026-12-29 with the installed 02.09.02.62: plate 3 of `ChipmunkTableH2D_v2.3mf` gives the app's 2 regions, and none with "On build
+plate only" off. A shelf of known size over a slab, put into a project, was found at its true place in the default and slim tree
+styles.

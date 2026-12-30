@@ -1,9 +1,11 @@
-"""nmview: show what Bambu Studio flags on an STL.
+"""nmview: show what Bambu Studio flags on an STL, or the unsupported overhangs on a project's plate.
 
 Usage: nmview [file.stl]
+       nmview [--plate N] project.3mf   (with --plate, slices that plate right away)
 Keys: n / p next / previous issue, f fit all, x X-ray, w wireframe, ctrl+o open, ctrl+q quit.
 """
 
+import argparse
 import html
 import os
 import sys
@@ -19,7 +21,7 @@ import vtkmodules.vtkInteractionStyle  # noqa: F401  (registers the interactor s
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401  (registers the OpenGL backend)
 from PySide6.QtCore import QFileSystemWatcher, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QPushButton, QSplitter,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
@@ -33,6 +35,7 @@ from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper, vtkPropPick
 
 from .analysis import Settings, analyze, categories, fmt
 from .bsImport import bambuInfo, loadBambu
+from .supports import loadPlateMesh, loadProject, plateChecked, plateReport, slicePlate, supportSettings
 
 colours = {
     "nm": (0.92, 0.10, 0.10),
@@ -43,8 +46,9 @@ colours = {
     "piece": (0.10, 0.85, 0.90),
     "flip": (0.20, 0.45, 1.00),
     "backhit": (1.00, 0.20, 0.55),
+    "support": (1.00, 0.25, 0.10),
 }
-shownByDefault = {"nm", "open", "flip", "backhit", "pinch", "piece"}
+shownByDefault = {"nm", "open", "flip", "backhit", "pinch", "piece", "support"}
 maxListed = 5000
 meshColour = (0.78, 0.78, 0.80)
 
@@ -111,16 +115,21 @@ class Bridge(QObject):
     loaded = Signal(object)
     failed = Signal(str)
     verified = Signal(object)
+    supports = Signal(object)
 
 
 class Viewer(QMainWindow):
-    def __init__(self, path=None):
+    def __init__(self, path=None, plate=0):
         super().__init__()
         self.resize(1500, 950)
         self.setAcceptDrops(True)
         self.path = None
         self.mesh = None
         self.report = None
+        self.project = None       # set for a 3mf, with the plate shown and its parts
+        self.plate = 0
+        self.parts = []
+        self.supportState = None  # None: not checked yet, "running", "done", or an error message
         self.generation = 0
         self.layerActors = {}
         self.selectActors = []
@@ -130,6 +139,7 @@ class Viewer(QMainWindow):
         self.bridge.loaded.connect(self.onLoaded)
         self.bridge.failed.connect(self.onFailed)
         self.bridge.verified.connect(self.onVerified)
+        self.bridge.supports.connect(self.onSupports)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self.onFileChanged)
         self.reloadTimer = QTimer(self, singleShot=True, interval=800)
@@ -138,9 +148,9 @@ class Viewer(QMainWindow):
         self.buildScene()
         self.buildPanel()
         self.buildActions()
-        self.statusBar().showMessage("Open an STL (ctrl+o) or drop one here. Coordinates are STL coordinates.")
+        self.statusBar().showMessage("Open an STL or a Bambu Studio project (ctrl+o), or drop one here.")
         if path:
-            self.load(path)
+            self.load(path, plate=plate, check=bool(plate))
 
     # ---- layout ----
 
@@ -204,6 +214,25 @@ class Viewer(QMainWindow):
             row.addWidget(w)
         layout.addLayout(row)
 
+        # only for a project
+        self.projectPanel = QWidget()
+        row = QHBoxLayout(self.projectPanel)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.plateBox = QComboBox()
+        self.plateBox.activated.connect(lambda k: self.load(self.path, plate=self.plateBox.itemData(k)))
+        self.supportButton = QPushButton("Find unsupported overhangs")
+        self.supportButton.setToolTip("Slices the plate with Bambu Studio, as saved in the 3mf")
+        self.supportButton.clicked.connect(self.checkSupports)
+        row.addWidget(self.plateBox)
+        row.addWidget(self.supportButton, 1)
+        self.projectPanel.hide()
+        layout.addWidget(self.projectPanel)
+
+        # only for an STL
+        self.stlPanel = QWidget()
+        stlLayout = QVBoxLayout(self.stlPanel)
+        stlLayout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.stlPanel)
         form = QFormLayout()
         self.nearTol = QDoubleSpinBox(decimals=5, minimum=1e-5, maximum=1.0, singleStep=0.0005, value=Settings.nearTol)
         self.nearTol.setSuffix(" mm")
@@ -211,7 +240,7 @@ class Viewer(QMainWindow):
         self.sliverArea.setSuffix(" mm²")
         form.addRow("Near-coincident within", self.nearTol)
         form.addRow("Sliver area below", self.sliverArea)
-        layout.addLayout(form)
+        stlLayout.addLayout(form)
         row = QHBoxLayout()
         reanalyze = QPushButton("Re-analyse")
         reanalyze.clicked.connect(lambda: self.load(self.path, keepCamera=True))
@@ -219,7 +248,7 @@ class Viewer(QMainWindow):
         self.verifyButton.clicked.connect(self.verify)
         row.addWidget(reanalyze)
         row.addWidget(self.verifyButton)
-        layout.addLayout(row)
+        stlLayout.addLayout(row)
 
         splitter = QSplitter(Qt.Vertical)
         self.tree = QTreeWidget()
@@ -252,8 +281,8 @@ class Viewer(QMainWindow):
     # ---- loading ----
 
     def openDialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open STL", os.path.dirname(self.path or os.getcwd()),
-                                              "STL files (*.stl *.STL);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open STL or project", os.path.dirname(self.path or os.getcwd()),
+                                              "STL and projects (*.stl *.STL *.3mf *.3MF);;All files (*)")
         if path:
             self.load(path)
 
@@ -266,13 +295,19 @@ class Viewer(QMainWindow):
         if urls:
             self.load(urls[0])
 
-    def load(self, path, keepCamera=False):
+    def load(self, path, keepCamera=False, plate=0, check=False):
+        """Show an STL, or a plate of a project (0: the plate shown, else the first with objects on it).
+        check also slices the plate once it is loaded."""
         if not path:
             return
         path = os.path.abspath(path)
-        keepCamera = keepCamera and path == self.path
+        if path == self.path:
+            plate = plate or self.plate
+        keepCamera = keepCamera and path == self.path and plate == self.plate
         self.generation += 1
         gen = self.generation
+        if path.lower().endswith(".3mf"):
+            return self.loadPlate(path, gen, keepCamera, plate, check)
         settings = Settings(nearTol=self.nearTol.value(), sliverArea=self.sliverArea.value())
         self.statusBar().showMessage(f"Loading {path} ...")
         self.summary.setText(f"<b>{os.path.basename(path)}</b><br>analysing ...")
@@ -282,22 +317,84 @@ class Viewer(QMainWindow):
                 mesh = loadBambu(path)
                 with np.errstate(all="ignore"):
                     report = analyze(mesh, settings)
-                self.bridge.loaded.emit((gen, path, mesh, report, keepCamera))
+                self.bridge.loaded.emit((gen, path, mesh, report, keepCamera, None))
             except Exception as e:
                 self.bridge.failed.emit(f"{path}: {e}")
         threading.Thread(target=work, daemon=True).start()
+
+    def loadPlate(self, path, gen, keepCamera, plate, check):
+        self.statusBar().showMessage(f"Loading {path} ...")
+        self.summary.setText(f"<b>{html.escape(os.path.basename(path))}</b><br>loading ...")
+
+        def work():
+            try:
+                project = loadProject(path)
+                index = plate or next((p.index for p in project.plates if p.instances), 1)
+                mesh, parts = loadPlateMesh(project, index)
+                report = plateReport(mesh, parts)
+                self.bridge.loaded.emit((gen, path, mesh, report, keepCamera, (project, index, parts, check)))
+            except Exception as e:
+                self.bridge.failed.emit(f"{path}: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def checkSupports(self):
+        """Slice the plate shown and mark the overhangs Bambu Studio found no support for."""
+        if self.project is None or self.supportState == "running":
+            return
+        gen, project, plate, mesh, parts = self.generation, self.project, self.plate, self.mesh, self.parts
+        self.supportState = "running"
+        self.supportButton.setEnabled(False)
+        self.showSummary()
+        self.statusBar().showMessage(f"Slicing plate {plate} with Bambu Studio (as long as in Bambu Studio itself) ...")
+
+        def work():
+            try:
+                regions, layerHeight = slicePlate(project, plate)
+                self.bridge.supports.emit((gen, plateReport(mesh, parts, regions, project, layerHeight)))
+            except Exception as e:
+                self.bridge.supports.emit((gen, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def onSupports(self, result):
+        gen, report = result
+        if gen != self.generation:
+            return
+        self.supportButton.setEnabled(True)
+        if isinstance(report, str):
+            self.supportState = report
+            self.showSummary()
+            self.statusBar().showMessage(report)
+            return
+        self.supportState = "done"
+        self.report = report
+        self.buildLayers()
+        self.fillTree()
+        self.showSummary()
+        self.statusBar().showMessage("Coordinates are plate coordinates.")
+        self.step(1)
+        self.render()
 
     def onFailed(self, message):
         self.summary.setText(f"<span style='color:#e55'>Failed: {message}</span>")
         self.statusBar().showMessage(message)
 
     def onLoaded(self, result):
-        gen, path, mesh, report, keepCamera = result
+        gen, path, mesh, report, keepCamera, plateInfo = result
         if gen != self.generation:
             return
         camera = self.saveCamera() if keepCamera else None
         self.path, self.mesh, self.report = path, mesh, report
-        self.setWindowTitle(os.path.basename(path))
+        self.project, self.plate, self.parts, check = plateInfo or (None, 0, [], False)
+        self.supportState = None
+        self.supportButton.setEnabled(self.project is not None and plateChecked(self.project, self.plate))
+        self.projectPanel.setVisible(self.project is not None)
+        self.stlPanel.setVisible(self.project is None)
+        self.plateBox.clear()
+        if self.project:
+            for p in self.project.plates:
+                self.plateBox.addItem(f"Plate {p.index}" + (f": {p.name}" if p.name else ""), p.index)
+            self.plateBox.setCurrentIndex(self.plateBox.findData(self.plate))
+        self.setWindowTitle(os.path.basename(path) + (f" - plate {self.plate}" if self.project else ""))
         if path not in self.watcher.files():
             self.watcher.addPath(path)
         self.buildMeshActor()
@@ -308,7 +405,12 @@ class Viewer(QMainWindow):
             self.restoreCamera(camera)
         else:
             self.fitAll(iso=True)
-        self.statusBar().showMessage(f"Loaded {path}. Coordinates are STL coordinates (Bambu Studio moves parts onto the plate).")
+        if self.project:
+            self.statusBar().showMessage(f"Loaded plate {self.plate} of {path}. Coordinates are plate coordinates.")
+            if check and self.supportButton.isEnabled():
+                self.checkSupports()
+        else:
+            self.statusBar().showMessage(f"Loaded {path}. Coordinates are STL coordinates (Bambu Studio moves parts onto the plate).")
 
     def onFileChanged(self, path):
         # editors and OpenSCAD replace the file, which drops it from the watch list
@@ -367,7 +469,7 @@ class Viewer(QMainWindow):
             issues = self.report.byCategory(cat)
             actors = []
             colour = colours[cat]
-            layer = self.top if cat in ("nm", "open", "pinch") else self.overlay
+            layer = self.top if cat in ("nm", "open", "pinch", "support") else self.overlay
             segs = [i.segments for i in issues if i.segments is not None]
             lines = None
             if segs:
@@ -413,7 +515,11 @@ class Viewer(QMainWindow):
             renderer.AddActor(actor)
         self.detail.setPlainText(f"{categories[issue.category]}: {issue.label}\ncentre {fmt(issue.center)}\n"
                                  f"bbox {fmt(issue.bboxMin)} to {fmt(issue.bboxMax)}\n\n{issue.detail}")
-        self.flyTo(issue.center, float(np.linalg.norm(issue.bboxMax - issue.bboxMin)))
+        size = float(np.linalg.norm(issue.bboxMax - issue.bboxMin))
+        if issue.category == "support":
+            self.flyTo(issue.center, size, fromBelow=True)   # an overhang only shows from underneath
+        else:
+            self.flyTo(issue.center, size)
 
     # ---- camera ----
 
@@ -443,11 +549,14 @@ class Viewer(QMainWindow):
         self.renderer.ResetCameraClippingRange()
         self.render()
 
-    def flyTo(self, center, size, steps=12):
+    def flyTo(self, center, size, steps=12, fromBelow=False):
         cam = self.renderer.GetActiveCamera()
         startFocal, startPos = np.array(cam.GetFocalPoint()), np.array(cam.GetPosition())
         direction = startPos - startFocal
         direction /= np.linalg.norm(direction) or 1.0
+        if fromBelow and direction[2] > -0.3:
+            flat = direction[:2] / (np.linalg.norm(direction[:2]) or 1.0)
+            direction = np.array([*(flat * 0.87), -0.5])
         modelSize = float(np.linalg.norm(self.mesh.vertices.max(axis=0) - self.mesh.vertices.min(axis=0)))
         distance = max(size * 4, modelSize * 0.04, 1.0)
         endFocal, endPos = np.asarray(center), np.asarray(center) + direction * distance
@@ -483,7 +592,36 @@ class Viewer(QMainWindow):
 
     # ---- panel ----
 
+    def showProjectSummary(self):
+        n, quiet = 0, 0
+        for issue in self.report.issues:
+            n, quiet = n + (not issue.minor), quiet + issue.minor
+        state = self.supportState
+        if not plateChecked(self.project, self.plate):
+            head = "Nothing to check on this plate: Bambu Studio only checks tree supports"
+        elif state is None:
+            head = "<span style='color:#fa3'>Overhangs not checked yet: the check slices the plate</span>"
+        elif state == "running":
+            head = f"<span style='color:#fa3'>Slicing plate {self.plate} with Bambu Studio ...</span>"
+        elif state != "done":
+            head = f"<span style='color:#f44'>{html.escape(state)}</span>"
+        elif n:
+            head = (f"<span style='color:#f44;font-size:15pt'><b>{n} overhang region{'s' if n != 1 else ''} "
+                    "could not get support</b></span>")
+        else:
+            head = "<span style='color:#4c4;font-size:15pt'><b>No unsupported-overhang warning</b></span>"
+        if quiet:
+            head += f"<br>{quiet} more too small for Bambu Studio's warning"
+        lines = [f"<b>{html.escape(os.path.basename(self.path))}</b>, plate {self.plate}", head]
+        for objectId in dict.fromkeys(p.objectId for p in self.parts):
+            name = html.escape(self.project.objects[objectId]["name"])
+            lines.append(f"<small>{name}: {html.escape(supportSettings(self.project, objectId))}</small>")
+        lines.append("<small>From the saved 3mf: save in Bambu Studio first if you changed anything</small>")
+        self.summary.setText("<br>".join(lines))
+
     def showSummary(self):
+        if self.project:
+            return self.showProjectSummary()
         r, s = self.report, self.mesh.stats
         if r.nonManifoldEdges:
             head = f"<span style='color:#f44;font-size:15pt'><b>Error: {r.nonManifoldEdges} non-manifold edge{'s' if r.nonManifoldEdges != 1 else ''}</b></span>"
@@ -509,8 +647,11 @@ class Viewer(QMainWindow):
         self.tree.clear()
         self.issueOrder = []
         for cat, title in categories.items():
+            if (cat == "support") != (self.project is not None):
+                continue
             issues = self.report.byCategory(cat)
-            top = QTreeWidgetItem([f"{title} ({len(issues)})"])
+            unchecked = cat == "support" and self.supportState != "done"
+            top = QTreeWidgetItem([f"{title} ({'not checked' if unchecked else len(issues)})"])
             top.setFlags(top.flags() | Qt.ItemIsUserCheckable)
             top.setCheckState(0, Qt.Checked if cat in shownByDefault else Qt.Unchecked)
             top.setData(0, Qt.UserRole, cat)
@@ -525,7 +666,7 @@ class Viewer(QMainWindow):
                 self.issueOrder.append((issue, item))
             if len(issues) > maxListed:
                 top.addChild(QTreeWidgetItem([f"... {len(issues) - maxListed} more (see nmcheck --all)"]))
-            top.setExpanded(cat in ("nm", "pinch", "piece") or (cat == "open" and len(issues) < 50))
+            top.setExpanded(cat in ("nm", "pinch", "piece", "support") or (cat == "open" and len(issues) < 50))
         self.tree.blockSignals(False)
         self.current = -1
 
@@ -555,7 +696,7 @@ class Viewer(QMainWindow):
         self.tree.setCurrentItem(self.issueOrder[visible[k]][1])
 
     def verify(self):
-        if not self.path:
+        if not self.path or self.project:
             return
         self.verifyButton.setEnabled(False)
         self.verifyButton.setText("Running bambu-studio --info ...")
@@ -587,6 +728,10 @@ class Viewer(QMainWindow):
 
 
 def main():
+    ap = argparse.ArgumentParser(prog="nmview", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--plate", type=int, default=0, metavar="N", help="plate of a 3mf project to slice and show")
+    args = ap.parse_args()
     # VTK's render window embeds through X11, so run under XWayland on a Wayland desktop
     if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
@@ -596,7 +741,7 @@ def main():
     QApplication.setDesktopFileName("nmview")
     app = QApplication.instance() or QApplication(sys.argv)
     app.setWindowIcon(QIcon.fromTheme("nmview", QIcon(str(Path(__file__).resolve().parent.parent / "assets" / "nmview.svg"))))
-    viewer = Viewer(sys.argv[1] if len(sys.argv) > 1 else None)
+    viewer = Viewer(args.file, args.plate)
     viewer.show()
     return app.exec()
 
