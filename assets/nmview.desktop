@@ -2,7 +2,7 @@
 Name=Non-manifold Viewer
 GenericName=STL Mesh Checker
 Comment=Show the non-manifold edges Bambu Studio reports on an STL
-Exec=/home/pvint/Documents/src/NonManifoldVisualizer/nmview %f
+Exec=nmview %f
 Icon=nmview
 Terminal=false
 Type=Application

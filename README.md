@@ -9,7 +9,7 @@ Shows exactly the non-manifold edges Bambu Studio reports on an STL, plus the us
 - `nmview file.stl`: 3D viewer (PySide6 + VTK) that highlights each issue and flies to it. It's also in the KDE
   menu (and favourites) as "Non-manifold Viewer", and in Dolphin's Open With for STLs.
 
-Both launchers are symlinked into `~/.local/bin`.
+To run them from anywhere, symlink both launchers into `~/.local/bin`: `ln -s "$PWD"/nm{check,view} ~/.local/bin/`.
 
 ## Why
 
@@ -39,10 +39,10 @@ triangle order in the file. To match it exactly, this tool compiles BS's own imp
 cmake -S bsmesh -B bsmesh/build && cmake --build bsmesh/build
 ```
 
-The build compiles the admesh, LocalesUtils and MeshDiagnostics sources in place from the BambuStudio tree
+The build compiles the admesh, LocalesUtils, MeshDiagnostics and MeshRaycast sources in place from the BambuStudio tree
 (`-DBAMBU_SRC=...`, default `~/Documents/src/BambuStudio`). `bsmesh/main.cpp` holds a copy of the static
 `trianglemesh_repair_on_import()` from `src/libslic3r/TriangleMesh.cpp`; re-check it after big BS updates.
-It needs system Boost (log, nowide) and Eigen3. Python needs numpy, scipy, PySide6 and vtk,
+It needs system Boost (log, nowide), Eigen3 and TBB. Python needs numpy, scipy, PySide6 and vtk,
 and shapely for the outlines of unsupported overhangs (without it only their middle is marked).
 
 Without the helper, both tools fall back to the exact-weld recipe above and say so. The fallback can differ from
@@ -128,7 +128,8 @@ Open With for STLs; Bambu Studio stays the default). Install:
 I=~/.local/share/icons/hicolor
 mkdir -p $I/scalable/apps && cp assets/nmview.svg $I/scalable/apps/
 for s in 32 48 64 128 256; do mkdir -p $I/${s}x${s}/apps; rsvg-convert -w $s -h $s assets/nmview.svg -o $I/${s}x${s}/apps/nmview.png; done
-cp assets/nmview.desktop ~/.local/share/applications/ && kbuildsycoca6
+# with this folder's path, so it also works when ~/.local/bin isn't in the desktop's PATH
+sed "s|^Exec=nmview|Exec=$PWD/nmview|" assets/nmview.desktop > ~/.local/share/applications/nmview.desktop && kbuildsycoca6
 # add to the application menu's favourites
 qdbus6 org.kde.ActivityManager /ActivityManager/Resources/Linking \
   org.kde.ActivityManager.ResourcesLinking.LinkResourceToActivity \
@@ -185,3 +186,8 @@ log is encrypted. The command-line slicer logs the same lines in plain text, so 
 Checked 2026-12-29 with the installed 02.09.02.62: plate 3 of `ChipmunkTableH2D_v2.3mf` gives the app's 2 regions, and none with "On build
 plate only" off. A shelf of known size over a slab, put into a project, was found at its true place in the default and slim tree
 styles.
+
+## Licence
+
+GNU AGPL v3, see [LICENSE](LICENSE). `bsmesh/main.cpp` and `bsmesh/log_stub.cpp` contain code from
+[Bambu Studio](https://github.com/bambulab/BambuStudio), which is under the same licence. This project isn't affiliated with Bambu Lab.
